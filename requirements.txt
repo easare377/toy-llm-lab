@@ -1,0 +1,7 @@
+datasets>=3.0
+numpy>=1.26
+tokenizers>=0.20
+torch>=2.4
+tqdm>=4.66
+matplotlib>=3.8
+pytest>=8.0

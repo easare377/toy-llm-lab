@@ -1,6 +1,10 @@
 # Generated model artifacts and prepared datasets
 checkpoints/
 toy_llm_data/*.bin
+tokenizers/
+datasets/
+outputs/
+project_reset_reports/
 
 # Jupyter-generated files
 .ipynb_checkpoints/
@@ -12,6 +16,7 @@ toy_llm_data/*.bin
 venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Local configuration and secrets
 .env
