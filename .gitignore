@@ -1,0 +1,24 @@
+# Generated model artifacts and prepared datasets
+checkpoints/
+toy_llm_data/*.bin
+
+# Jupyter-generated files
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+.virtual_documents/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local configuration and secrets
+.env
+.env.*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
