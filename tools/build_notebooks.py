@@ -1,4 +1,4 @@
-"""Build the three notebook front ends from readable cell source strings."""
+"""Build the notebook front ends from readable cell source strings."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ def code(text: str) -> dict:
 
 
 def notebook(cells: list[dict], old_path: Path) -> dict:
-    old = json.loads(old_path.read_text(encoding="utf-8"))
+    metadata_source = old_path if old_path.exists() else ROOT / "02_prepare_data.ipynb"
+    old = json.loads(metadata_source.read_text(encoding="utf-8"))
     return {
         "cells": cells,
         "metadata": old.get("metadata", {}),
@@ -286,14 +287,18 @@ preparation_cells = [
         PREPARE_DATASETS = ["tinystories", "wikipedia", "fineweb_edu"]
 
         TRAIN_TOKEN_TARGETS = {
-            "tinystories": 30_000_000,
-            "wikipedia": 50_000_000,
-            "fineweb_edu": 50_000_000,
+            # 10B total tokens for the 500M-class experiment. At uint32 this
+            # requires about 40 GB for the training binaries alone.
+            # TinyStories exhausts at about 485.3M/4.88M with this tokenizer
+            # and filtering, so leave headroom below the observed maximum.
+            "tinystories": 480_000_000,
+            "wikipedia": 2_000_000_000,
+            "fineweb_edu": 7_520_000_000,
         }
         VAL_TOKEN_TARGETS = {
-            "tinystories": 1_000_000,
-            "wikipedia": 1_000_000,
-            "fineweb_edu": 1_000_000,
+            "tinystories": 4_500_000,
+            "wikipedia": 10_000_000,
+            "fineweb_edu": 10_000_000,
         }
 
         DATASET_OUTPUT_ROOT = Path("datasets")
@@ -302,8 +307,11 @@ preparation_cells = [
             "wikipedia": None,
             "fineweb_edu": None,
         }  # Set a Hugging Face commit SHA here for fully pinned source data.
-        SKIP_EXISTING = True
-        OVERWRITE_EXISTING = False
+        # Existing smaller binaries must be replaced to reach the new targets.
+        # Replacement is atomic: the old directory remains until the new one
+        # is fully prepared and validated.
+        SKIP_EXISTING = False
+        OVERWRITE_EXISTING = True
         RANDOM_SEED = 42
         VALIDATION_FRACTION = 0.02
         MIN_DOCUMENT_LENGTH = 20
@@ -451,6 +459,193 @@ preparation_cells = [
 ]
 
 
+preparation2_cells = [
+    markdown(
+        """
+        # 02b — Prepare specialized continuation-pretraining datasets
+
+        This notebook reuses the existing `general_bpe_16k` tokenizer and prepares
+        only Cosmopedia v2, FineMath-4plus, and Stack-Edu Python. It does not
+        re-tokenize or overwrite TinyStories, Wikipedia, or FineWeb-Edu.
+
+        Stack-Edu publishes metadata and Software Heritage blob IDs rather than
+        source text in its Parquet files. The shared loader hydrates those blobs
+        concurrently from Software Heritage's public S3 bucket. This makes the
+        Python portion slower and more network-intensive than the other sources.
+        """
+    ),
+    code(
+        """
+        import os
+        from pathlib import Path
+
+        # =========================================
+        # SPECIALIZED DATA PREPARATION CONFIGURATION
+        # =========================================
+        TOKENIZER_PATH = Path("tokenizers/general_bpe_16k/tokenizer.json")
+        PREPARE_DATASETS = [
+            "cosmopedia_v2",
+            "finemath",
+            "stack_edu_python",
+        ]
+
+        # Two billion additional prepared tokens (~8 GB as uint32).
+        TRAIN_TOKEN_TARGETS = {
+            "cosmopedia_v2": 1_000_000_000,
+            "finemath": 500_000_000,
+            "stack_edu_python": 500_000_000,
+        }
+        VAL_TOKEN_TARGETS = {
+            "cosmopedia_v2": 5_000_000,
+            "finemath": 5_000_000,
+            "stack_edu_python": 5_000_000,
+        }
+
+        DATASET_OUTPUT_ROOT = Path("datasets")
+        SOURCE_REVISIONS = {
+            "cosmopedia_v2": None,
+            "finemath": None,
+            "stack_edu_python": None,
+        }  # Replace None with Hugging Face commit SHAs for pinned inputs.
+
+        SKIP_EXISTING = True
+        OVERWRITE_EXISTING = False
+        RANDOM_SEED = 42
+        VALIDATION_FRACTION = 0.01
+        MIN_DOCUMENT_LENGTH = 20
+
+        # Stack-Edu fetches source blobs from public S3. Reduce this if the
+        # connection is unstable; increase cautiously to trade bandwidth for speed.
+        STACK_EDU_FETCH_WORKERS = 16
+        os.environ["STACK_EDU_FETCH_WORKERS"] = str(STACK_EDU_FETCH_WORKERS)
+
+        # Nothing downloads until this is explicitly enabled.
+        RUN_PREPARATION = False
+        """
+    ),
+    code(
+        """
+        from src.dataset_registry import describe_registry
+        from src.tokenizer_utils import load_tokenizer
+
+        if not TOKENIZER_PATH.is_file():
+            raise FileNotFoundError(
+                f"Tokenizer not found: {TOKENIZER_PATH}. Run 01_tokenizer.ipynb first."
+            )
+
+        tokenizer, tokenizer_metadata = load_tokenizer(TOKENIZER_PATH)
+        tokenizer_fingerprint = tokenizer_metadata["tokenizer_fingerprint"]
+        tokenizer_name = tokenizer_metadata["tokenizer_name"]
+        registered = {item["name"]: item for item in describe_registry()}
+        missing_registry_entries = [
+            name for name in PREPARE_DATASETS if name not in registered
+        ]
+        if missing_registry_entries:
+            raise KeyError(f"Datasets are not registered: {missing_registry_entries}")
+
+        print("Tokenizer:", TOKENIZER_PATH)
+        print("Name:", tokenizer_name)
+        print("Vocabulary size:", tokenizer.get_vocab_size())
+        print("Fingerprint:", tokenizer_fingerprint)
+        print("\\nSelected specialized sources:")
+        for name in PREPARE_DATASETS:
+            item = registered[name]
+            print(f"- {name}: {item['path']} / {item['config']}")
+        """
+    ),
+    code(
+        """
+        from src.data_loader import discover_prepared_datasets
+
+        already_available = discover_prepared_datasets(
+            DATASET_OUTPUT_ROOT,
+            tokenizer_fingerprint,
+            verify_hashes=False,
+        )
+        print("Prepared specialized datasets already available:")
+        found_any = False
+        for name in PREPARE_DATASETS:
+            if name in already_available:
+                found_any = True
+                item = already_available[name]
+                print(
+                    f"- {name}: train={item.training_tokens:,}, "
+                    f"validation={item.validation_tokens:,}"
+                )
+        if not found_any:
+            print("- none")
+        """
+    ),
+    markdown(
+        """
+        ## Prepare selected datasets
+
+        Keep `OVERWRITE_EXISTING=False` to protect completed artifacts. If a run is
+        interrupted, the completed old datasets remain intact. Stack-Edu requires
+        `boto3` (included in `requirements.txt`) and many public S3 requests.
+        """
+    ),
+    code(
+        """
+        from src.data_preparation import prepare_dataset
+
+        preparation_results = []
+        if not RUN_PREPARATION:
+            print("Preparation is disabled. Set RUN_PREPARATION=True when ready.")
+        else:
+            if "stack_edu_python" in PREPARE_DATASETS:
+                try:
+                    import boto3  # noqa: F401
+                except ImportError as exc:
+                    raise ImportError(
+                        "Install the updated requirements before Stack-Edu: "
+                        "pip install -r requirements.txt"
+                    ) from exc
+
+            for dataset_name in PREPARE_DATASETS:
+                print(f"\\nPreparing {dataset_name}...")
+                result = prepare_dataset(
+                    dataset_name=dataset_name,
+                    tokenizer_path=TOKENIZER_PATH,
+                    tokenizer_name=tokenizer_name,
+                    output_root=DATASET_OUTPUT_ROOT,
+                    train_token_target=TRAIN_TOKEN_TARGETS[dataset_name],
+                    validation_token_target=VAL_TOKEN_TARGETS[dataset_name],
+                    skip_existing=SKIP_EXISTING,
+                    overwrite_existing=OVERWRITE_EXISTING,
+                    random_seed=RANDOM_SEED,
+                    validation_fraction=VALIDATION_FRACTION,
+                    minimum_document_length=MIN_DOCUMENT_LENGTH,
+                    source_revision=SOURCE_REVISIONS.get(dataset_name),
+                )
+                preparation_results.append(result)
+                print(
+                    f"{dataset_name}: {result.status}; "
+                    f"train={result.metadata['training_tokens']:,}; "
+                    f"validation={result.metadata['validation_tokens']:,}"
+                )
+        """
+    ),
+    code(
+        """
+        compatible = discover_prepared_datasets(
+            DATASET_OUTPUT_ROOT,
+            tokenizer_fingerprint,
+            verify_hashes=False,
+        )
+        print("Compatible specialized outputs:")
+        for name in PREPARE_DATASETS:
+            if name in compatible:
+                item = compatible[name]
+                print(
+                    f"- {name}: train={item.training_tokens:,}, "
+                    f"validation={item.validation_tokens:,}, directory={item.directory}"
+                )
+        """
+    ),
+]
+
+
 model_cells = [
     markdown(
         """
@@ -478,37 +673,72 @@ model_cells = [
         )
         DATASET_ROOT = Path("datasets")
 
-        TRAINING_DATASETS = ["tinystories", "wikipedia", "fineweb_edu"]
+        # Specialized 2B-token continuation mixture. The three original prepared
+        # datasets are reused; Notebook 02b supplies the three new datasets.
+        TRAINING_DATASETS = [
+            "tinystories",
+            "wikipedia",
+            "fineweb_edu",
+            "cosmopedia_v2",
+            "finemath",
+            "stack_edu_python",
+        ]
         DATASET_WEIGHTS = {
-            "tinystories": 0.2,
-            "wikipedia": 0.4,
-            "fineweb_edu": 0.4,
+            "tinystories": 0.05,
+            "wikipedia": 0.10,
+            "fineweb_edu": 0.35,
+            "cosmopedia_v2": 0.30,
+            "finemath": 0.10,
+            "stack_edu_python": 0.10,
         }
-        EVALUATION_DATASETS = ["tinystories", "wikipedia", "fineweb_edu"]
+        EVALUATION_DATASETS = list(TRAINING_DATASETS)
 
-        PRETRAINING_MODE = "scratch"  # "scratch" or "continue"
-        INITIAL_CHECKPOINT = None      # model weights for a new continuation run
-        RESUME_CHECKPOINT = None       # complete state for the same interrupted run
-        RUN_NAME = "general_gpt_v1"
+        # Start from the completed base model without modifying its checkpoints.
+        # Once this specialized run has a latest.pt, restarting the notebook
+        # automatically resumes its complete model/optimizer/scaler state.
+        RUN_NAME = "gpt500m_specialized_v1"
+        BASE_FINAL_CHECKPOINT = Path("checkpoints/gpt500m_v1/final.pt")
+        BASE_LATEST_CHECKPOINT = Path("checkpoints/gpt500m_v1/latest.pt")
+        SPECIALIZED_LATEST_CHECKPOINT = Path("checkpoints") / RUN_NAME / "latest.pt"
 
-        # Preserved 41.8M-style architecture defaults.
-        D_MODEL = 512
-        N_HEADS = 8
-        N_LAYERS = 8
-        D_FF = 2048
+        if SPECIALIZED_LATEST_CHECKPOINT.is_file():
+            PRETRAINING_MODE = "scratch"
+            INITIAL_CHECKPOINT = None
+            RESUME_CHECKPOINT = SPECIALIZED_LATEST_CHECKPOINT
+        else:
+            PRETRAINING_MODE = "continue"
+            INITIAL_CHECKPOINT = (
+                BASE_FINAL_CHECKPOINT
+                if BASE_FINAL_CHECKPOINT.is_file()
+                else BASE_LATEST_CHECKPOINT if BASE_LATEST_CHECKPOINT.is_file() else None
+            )
+            RESUME_CHECKPOINT = None
+
+        # Efficient 500M-class profile. With the 16K tokenizer this is about
+        # 492.4M trainable parameters; the notebook prints the exact count.
+        D_MODEL = 1280
+        N_HEADS = 20
+        N_LAYERS = 18
+        D_FF = 5120
         MAX_SEQ_LEN = 1024
-        DROPOUT = 0.1
+        DROPOUT = 0.0
+        GRADIENT_CHECKPOINTING = True
 
-        BLOCK_SIZE = 256
-        BATCH_SIZE = 8
-        GRAD_ACCUM_STEPS = 4
-        LEARNING_RATE = 3e-4
-        MIN_LEARNING_RATE = 3e-5
+        # Hardware-validated RTX 3090 profile: 32,768 tokens/optimizer step.
+        # If 1,024 tokens does not fit alongside other GPU workloads, use
+        # BLOCK_SIZE=512 and GRAD_ACCUM_STEPS=64 to preserve the same batch.
+        BLOCK_SIZE = 1024
+        BATCH_SIZE = 1
+        GRAD_ACCUM_STEPS = 32
+        LEARNING_RATE = 1e-4
+        MIN_LEARNING_RATE = 1e-5
         WEIGHT_DECAY = 0.1
         GRAD_CLIP = 1.0
-        WARMUP_STEPS = 100
-        MAX_STEPS = 5_000
-        STEPS_THIS_RUN = 50
+        WARMUP_STEPS = 500
+        TARGET_TRAINING_TOKENS = 2_000_000_000
+        TOKENS_PER_STEP = BLOCK_SIZE * BATCH_SIZE * GRAD_ACCUM_STEPS
+        MAX_STEPS = (TARGET_TRAINING_TOKENS + TOKENS_PER_STEP - 1) // TOKENS_PER_STEP
+        STEPS_THIS_RUN = 100
         LOG_INTERVAL = 10
         EVAL_INTERVAL = 100
         EVAL_BATCHES = 10
@@ -573,10 +803,13 @@ model_cells = [
             d_ff=D_FF,
             max_seq_len=MAX_SEQ_LEN,
             dropout=DROPOUT,
+            gradient_checkpointing=GRADIENT_CHECKPOINTING,
         )
         model = build_model(model_config).to(device)
         print("Tokenizer fingerprint:", TOKENIZER_FINGERPRINT)
         print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+        print(f"Tokens per optimizer step: {TOKENS_PER_STEP:,}")
+        print(f"Optimizer steps for target: {MAX_STEPS:,}")
         """
     ),
     code(
@@ -891,23 +1124,30 @@ model_cells = [
     ),
     markdown(
         """
-        ## Optional Dolly supervised fine-tuning
+        ## Optional mixed supervised fine-tuning
 
-        This preserves the existing instruction/response workflow. It uses the
-        currently loaded compatible model and tokenizer, masks prompt tokens from
-        loss, and saves SFT separately under the experiment directory.
+        The default mixture combines Dolly 15K with UltraChat 200K. It samples
+        examples lazily, masks prompt tokens from loss, and saves SFT separately
+        under the experiment directory. No SFT data is downloaded unless
+        `RUN_SFT=True`.
         """
     ),
     code(
         """
-        SFT_SEQ_LEN = min(512, MAX_SEQ_LEN)
-        SFT_BATCH_SIZE = 4
-        SFT_GRAD_ACCUM = 4
-        SFT_LEARNING_RATE = 1e-4
-        SFT_TOTAL_STEPS = 1_000
+        SFT_DATASETS = ["databricks_dolly_15k", "ultrachat_200k"]
+        SFT_DATASET_WEIGHTS = {
+            "databricks_dolly_15k": 0.2,
+            "ultrachat_200k": 0.8,
+        }
+        SFT_SEQ_LEN = min(1024, MAX_SEQ_LEN)
+        SFT_BATCH_SIZE = 1
+        SFT_GRAD_ACCUM = 32
+        SFT_LEARNING_RATE = 2e-5
+        SFT_TOTAL_STEPS = 10_000
         SFT_STEPS_THIS_RUN = 100
-        SFT_EVAL_INTERVAL = 50
-        SFT_CHECKPOINT_INTERVAL = 100
+        SFT_EVAL_INTERVAL = 100
+        SFT_EVAL_BATCHES = 20
+        SFT_CHECKPOINT_INTERVAL = 250
         SFT_RESUME_CHECKPOINT = None
 
         def format_sft_prompt(instruction, context=""):
@@ -916,49 +1156,131 @@ model_cells = [
                 prompt += f"### Context:\\n{context.strip()}\\n\\n"
             return prompt + "### Response:\\n"
 
-        def encode_sft_example(example):
-            instruction = (example["instruction"] or "").strip()
-            context = (example["context"] or "").strip()
-            response = (example["response"] or "").strip()
-            if not instruction or not response:
-                return None
-            prompt_ids = tokenizer.encode(
-                format_sft_prompt(instruction, context), add_special_tokens=False
-            ).ids
-            response_ids = tokenizer.encode(response, add_special_tokens=False).ids
+        def dolly_messages(example):
+            instruction = (example.get("instruction") or "").strip()
+            context = (example.get("context") or "").strip()
+            response = (example.get("response") or "").strip()
+            if context:
+                instruction += f"\\n\\n### Context:\\n{context}"
+            return [
+                {"role": "user", "content": instruction},
+                {"role": "assistant", "content": response},
+            ]
+
+        def ultrachat_messages(example):
+            '''Use the first complete user/assistant exchange from a conversation.'''
+            selected = []
+            for message in example.get("messages", []):
+                role = message.get("role")
+                content = (message.get("content") or "").strip()
+                if not content:
+                    continue
+                if role == "system" and not selected:
+                    selected.append({"role": "system", "content": content})
+                elif role == "user" and not any(m["role"] == "user" for m in selected):
+                    selected.append({"role": "user", "content": content})
+                elif role == "assistant" and any(m["role"] == "user" for m in selected):
+                    selected.append({"role": "assistant", "content": content})
+                    break
+            return selected
+
+        def encode_sft_messages(messages):
+            token_ids = []
+            supervised = []
             eos_id = tokenizer.token_to_id("[EOS]")
-            token_ids = prompt_ids + response_ids + [eos_id]
-            if len(token_ids) - 1 > SFT_SEQ_LEN:
+
+            def append_text(text, train_on_text=False):
+                ids = tokenizer.encode(text, add_special_tokens=False).ids
+                token_ids.extend(ids)
+                supervised.extend([train_on_text] * len(ids))
+
+            for message in messages:
+                role = message.get("role")
+                content = (message.get("content") or "").strip()
+                if not content:
+                    continue
+                if role == "system":
+                    append_text(f"### System:\\n{content}\\n\\n")
+                elif role == "user":
+                    append_text(f"### Instruction:\\n{content}\\n\\n")
+                elif role == "assistant":
+                    append_text("### Response:\\n")
+                    append_text(content, train_on_text=True)
+                    token_ids.append(eos_id)
+                    supervised.append(True)
+
+            if len(token_ids) < 2 or len(token_ids) - 1 > SFT_SEQ_LEN:
                 return None
-            labels = token_ids[1:]
-            labels[: max(0, len(prompt_ids) - 1)] = [-100] * max(0, len(prompt_ids) - 1)
+            labels = [
+                token_id if is_supervised else -100
+                for token_id, is_supervised in zip(token_ids[1:], supervised[1:])
+            ]
+            if all(label == -100 for label in labels):
+                return None
             return {"input_ids": token_ids[:-1], "labels": labels}
         """
     ),
     code(
         """
         if not RUN_SFT:
-            print("Dolly fine-tuning is disabled. Set RUN_SFT=True when ready.")
+            print("Mixed fine-tuning is disabled. Set RUN_SFT=True when ready.")
         else:
             from datasets import load_dataset
-            from tqdm.auto import tqdm
 
             dolly = load_dataset("databricks/databricks-dolly-15k", split="train")
-            raw_splits = dolly.train_test_split(test_size=0.05, seed=RANDOM_SEED)
-            sft_train = [
-                encoded for example in tqdm(raw_splits["train"], desc="Dolly train")
-                if (encoded := encode_sft_example(example)) is not None
-            ]
-            sft_validation = [
-                encoded for example in tqdm(raw_splits["test"], desc="Dolly validation")
-                if (encoded := encode_sft_example(example)) is not None
-            ]
+            dolly_splits = dolly.train_test_split(test_size=0.05, seed=RANDOM_SEED)
+            sft_sources = {
+                "databricks_dolly_15k": {
+                    "train": dolly_splits["train"],
+                    "validation": dolly_splits["test"],
+                    "adapter": dolly_messages,
+                },
+                "ultrachat_200k": {
+                    "train": load_dataset(
+                        "HuggingFaceH4/ultrachat_200k", split="train_sft"
+                    ),
+                    "validation": load_dataset(
+                        "HuggingFaceH4/ultrachat_200k", split="test_sft"
+                    ),
+                    "adapter": ultrachat_messages,
+                },
+            }
+            selected_sft_sources = {
+                name: sft_sources[name] for name in SFT_DATASETS
+            }
+            weight_total = sum(SFT_DATASET_WEIGHTS[name] for name in SFT_DATASETS)
+            sft_probabilities = np.array(
+                [SFT_DATASET_WEIGHTS[name] / weight_total for name in SFT_DATASETS]
+            )
+            print("SFT rows:")
+            for name, source in selected_sft_sources.items():
+                print(
+                    f"- {name}: train={len(source['train']):,}, "
+                    f"validation={len(source['validation']):,}, "
+                    f"weight={SFT_DATASET_WEIGHTS[name]:.2f}"
+                )
+
             pad_id = tokenizer.token_to_id("[PAD]")
             sft_rng = np.random.default_rng(RANDOM_SEED)
+            sft_eval_rng = np.random.default_rng(RANDOM_SEED + 1)
 
             def get_sft_batch(split="train"):
-                data = sft_train if split == "train" else sft_validation
-                examples = [data[i] for i in sft_rng.integers(0, len(data), SFT_BATCH_SIZE)]
+                rng = sft_rng if split == "train" else sft_eval_rng
+                examples = []
+                attempts = 0
+                while len(examples) < SFT_BATCH_SIZE:
+                    attempts += 1
+                    if attempts > 1_000:
+                        raise RuntimeError(
+                            "Could not sample enough SFT examples within SFT_SEQ_LEN."
+                        )
+                    dataset_name = rng.choice(SFT_DATASETS, p=sft_probabilities)
+                    source = selected_sft_sources[dataset_name]
+                    data = source[split]
+                    raw = data[int(rng.integers(0, len(data)))]
+                    encoded = encode_sft_messages(source["adapter"](raw))
+                    if encoded is not None:
+                        examples.append(encoded)
                 length = max(len(item["input_ids"]) for item in examples)
                 x = torch.full((SFT_BATCH_SIZE, length), pad_id, dtype=torch.long)
                 y = torch.full((SFT_BATCH_SIZE, length), -100, dtype=torch.long)
@@ -968,6 +1290,12 @@ model_cells = [
                     y[index, :size] = torch.tensor(item["labels"])
                 return x.to(device), y.to(device)
 
+            # Pretraining and SFT use separate optimizers. Release a restored
+            # pretraining optimizer state before allocating SFT Adam moments.
+            if "optimizer" in globals():
+                del optimizer
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
             sft_optimizer = torch.optim.AdamW(
                 model.parameters(), lr=SFT_LEARNING_RATE, weight_decay=0.01
             )
@@ -983,16 +1311,30 @@ model_cells = [
                     scaler=sft_scaler,
                     expected_tokenizer_fingerprint=TOKENIZER_FINGERPRINT,
                     expected_model_config=model_config.to_dict(),
-                    expected_training_datasets=["databricks_dolly_15k"],
-                    expected_dataset_weights={"databricks_dolly_15k": 1.0},
+                    expected_training_datasets=SFT_DATASETS,
+                    expected_dataset_weights=SFT_DATASET_WEIGHTS,
                     map_location=device,
                 )
                 sft_start = int(restored["step"])
                 sft_history = restored["history"]
 
+            @torch.no_grad()
+            def evaluate_sft(eval_batches=SFT_EVAL_BATCHES):
+                model.eval()
+                losses = []
+                for _ in range(eval_batches):
+                    x, y = get_sft_batch("validation")
+                    with torch.autocast(
+                        device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                    ):
+                        _, loss = model(x, targets=y)
+                    losses.append(loss.item())
+                model.train()
+                return float(np.mean(losses))
+
             model.train()
             sft_end = min(sft_start + SFT_STEPS_THIS_RUN, SFT_TOTAL_STEPS)
-            for step in trange(sft_start + 1, sft_end + 1, desc="Dolly SFT"):
+            for step in trange(sft_start + 1, sft_end + 1, desc="Mixed SFT"):
                 sft_optimizer.zero_grad(set_to_none=True)
                 running = 0.0
                 for _ in range(SFT_GRAD_ACCUM):
@@ -1008,15 +1350,11 @@ model_cells = [
                 sft_scaler.step(sft_optimizer)
                 sft_scaler.update()
                 if step % SFT_EVAL_INTERVAL == 0 or step == sft_end:
-                    model.eval()
-                    with torch.no_grad():
-                        x, y = get_sft_batch("validation")
-                        _, val_loss = model(x, targets=y)
-                    model.train()
+                    val_loss = evaluate_sft()
                     sft_history["step"].append(step)
                     sft_history["train_loss"].append(running / SFT_GRAD_ACCUM)
-                    sft_history["validation_loss"].append(val_loss.item())
-                    print(f"SFT {step}: train={running/SFT_GRAD_ACCUM:.4f}, val={val_loss.item():.4f}")
+                    sft_history["validation_loss"].append(val_loss)
+                    print(f"SFT {step}: train={running/SFT_GRAD_ACCUM:.4f}, val={val_loss:.4f}")
                 if step % SFT_CHECKPOINT_INTERVAL == 0 or step == sft_end:
                     save_training_checkpoint(
                         sft_path,
@@ -1027,8 +1365,8 @@ model_cells = [
                         history=sft_history,
                         model_config=model_config.to_dict(),
                         tokenizer_fingerprint=TOKENIZER_FINGERPRINT,
-                        training_datasets=["databricks_dolly_15k"],
-                        dataset_weights={"databricks_dolly_15k": 1.0},
+                        training_datasets=SFT_DATASETS,
+                        dataset_weights=SFT_DATASET_WEIGHTS,
                         extra={"stage": "supervised_fine_tuning"},
                     )
         """
@@ -1063,6 +1401,7 @@ model_cells = [
 
 write_notebook("01_tokenizer.ipynb", tokenizer_cells)
 write_notebook("02_prepare_data.ipynb", preparation_cells)
+write_notebook("02_prepare_data2.ipynb", preparation2_cells)
 write_notebook("03_model_architecture.ipynb", model_cells)
 write_notebook(
     "04_pretraining.ipynb",

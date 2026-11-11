@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 @dataclass(frozen=True)
@@ -18,8 +19,9 @@ class ModelConfig:
     d_ff: int = 2048
     max_seq_len: int = 1024
     dropout: float = 0.1
+    gradient_checkpointing: bool = False
 
-    def to_dict(self) -> dict[str, int | float]:
+    def to_dict(self) -> dict[str, int | float | bool]:
         return asdict(self)
 
 
@@ -153,10 +155,12 @@ class ToyGPT(nn.Module):
         d_ff: int = 2048,
         max_seq_len: int = 1024,
         dropout: float = 0.1,
+        gradient_checkpointing: bool = False,
     ):
         super().__init__()
         self.vocab_size = vocab_size
         self.max_seq_len = max_seq_len
+        self.gradient_checkpointing = gradient_checkpointing
         self.token_embedding = TokenEmbedding(vocab_size, d_model)
         self.blocks = nn.ModuleList(
             [
@@ -188,7 +192,10 @@ class ToyGPT(nn.Module):
             )
         x = self.token_embedding(input_ids)
         for block in self.blocks:
-            x = block(x)
+            if self.gradient_checkpointing and self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
         logits = self.lm_head(self.final_norm(x))
         loss = None
         if targets is not None:
@@ -199,7 +206,7 @@ class ToyGPT(nn.Module):
         return logits, loss
 
 
-def build_model(config: ModelConfig | dict[str, int | float]) -> ToyGPT:
+def build_model(config: ModelConfig | dict[str, int | float | bool]) -> ToyGPT:
     """Construct :class:`ToyGPT` from a dataclass or checkpoint dictionary."""
 
     values = config.to_dict() if isinstance(config, ModelConfig) else dict(config)

@@ -8,13 +8,21 @@ import pytest
 import torch
 
 from src.checkpoint_utils import (
+    capture_random_states,
     CheckpointCompatibilityError,
     load_for_continued_pretraining,
+    restore_random_states,
     resume_training,
     save_training_checkpoint,
 )
-from src.data_loader import MultiDatasetBatcher, discover_prepared_datasets
+from src.data_loader import (
+    ExhaustiveDatasetBatcher,
+    MultiDatasetBatcher,
+    PreparedDataset,
+    discover_prepared_datasets,
+)
 from src.data_preparation import prepare_dataset
+from src.dataset_registry import DATASET_REGISTRY, _hydrate_records_bounded
 from src.model import ModelConfig, build_model
 from src.project_cleanup import (
     CONFIRMATION_PHRASE,
@@ -34,14 +42,49 @@ from src.tokenizer_utils import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_rng_restore_normalizes_saved_tensor_dtype_and_device():
+    states = capture_random_states()
+    states["torch_cpu"] = states["torch_cpu"].to(dtype=torch.int64)
+    if "torch_cuda" in states:
+        states["torch_cuda"] = [
+            state.to(device="cuda", dtype=torch.int64)
+            for state in states["torch_cuda"]
+        ]
+    restore_random_states(states)
+    assert torch.get_rng_state().dtype == torch.uint8
+
+
+def test_specialized_dataset_registry_and_bounded_hydration():
+    assert DATASET_REGISTRY["cosmopedia_v2"].config == "cosmopedia-v2"
+    assert DATASET_REGISTRY["finemath"].config == "finemath-4plus"
+    stack = DATASET_REGISTRY["stack_edu_python"]
+    assert stack.config == "Python"
+    assert stack.content_hydrator == "software_heritage_s3_gzip"
+
+    records = [{"blob_id": str(index)} for index in range(8)]
+    hydrated = list(
+        _hydrate_records_bounded(
+            records,
+            lambda record: f"source-{record['blob_id']}",
+            max_workers=2,
+            prefetch=3,
+        )
+    )
+    assert [record["blob_id"] for record in hydrated] == [str(i) for i in range(8)]
+    assert [record["text"] for record in hydrated] == [f"source-{i}" for i in range(8)]
+
+
 def test_existing_tokenizer_load_encode_decode():
-    path = PROJECT_ROOT / "toy_llm_tokenizer" / "tokenizer.json"
+    preferred = PROJECT_ROOT / "tokenizers" / "general_bpe_16k" / "tokenizer.json"
+    legacy = PROJECT_ROOT / "toy_llm_tokenizer" / "tokenizer.json"
+    path = preferred if preferred.is_file() else legacy
+    assert path.is_file(), "Run the tokenizer notebook before testing project artifacts."
     tokenizer, metadata = load_tokenizer(path)
     text = "Machine learning models learn patterns from data."
     encoded = tokenizer.encode(text)
     assert encoded.ids
     assert tokenizer.decode(encoded.ids) == text
-    assert metadata["legacy_unregistered"] is True
+    assert bool(metadata.get("legacy_unregistered")) is (path == legacy)
     assert metadata["tokenizer_fingerprint"] == tokenizer_fingerprint(path)
 
 
@@ -193,6 +236,68 @@ def test_memmap_weighted_sampling_and_shift(
     assert torch.equal(fixed_a[0], fixed_b[0])
 
 
+def test_exhaustive_batcher_consumes_all_tokens_and_resumes_exactly(tmp_path):
+    prepared = {}
+    expected_targets = {}
+    for name, values in {
+        "first": np.arange(18, dtype=np.uint32),
+        "second": np.arange(100, 111, dtype=np.uint32),
+    }.items():
+        directory = tmp_path / name
+        directory.mkdir()
+        train_path = directory / "train.bin"
+        validation_path = directory / "validation.bin"
+        values.tofile(train_path)
+        values[:4].tofile(validation_path)
+        prepared[name] = PreparedDataset(
+            name=name,
+            directory=directory,
+            train_path=train_path,
+            validation_path=validation_path,
+            metadata={
+                "training_tokens": len(values),
+                "validation_tokens": 4,
+            },
+        )
+        expected_targets[name] = values[1:].astype(np.int64).tolist()
+
+    batcher = ExhaustiveDatasetBatcher(
+        prepared,
+        block_size=8,
+        seed=123,
+    )
+    consumed = {name: [] for name in prepared}
+    for _ in range(2):
+        x, y = batcher.get_batch()
+        consumed[batcher.last_dataset].extend(y.flatten().tolist())
+        assert torch.equal(x[:, 1:], y[:, :-1])
+    saved_state = batcher.state_dict()
+
+    first_remainder = []
+    while not batcher.exhausted:
+        x, y = batcher.get_batch()
+        name = batcher.last_dataset
+        values = y.flatten().tolist()
+        consumed[name].extend(values)
+        first_remainder.append((name, x.tolist(), y.tolist()))
+
+    assert consumed == expected_targets
+    assert batcher.consumed_target_tokens == 27
+    assert batcher.progress()["fraction"] == 1.0
+    with pytest.raises(StopIteration):
+        batcher.get_batch()
+
+    resumed = ExhaustiveDatasetBatcher(prepared, block_size=8, seed=999)
+    resumed.load_state_dict(saved_state)
+    second_remainder = []
+    while not resumed.exhausted:
+        x, y = resumed.get_batch()
+        second_remainder.append(
+            (resumed.last_dataset, x.tolist(), y.tolist())
+        )
+    assert second_remainder == first_remainder
+
+
 def test_deterministic_document_level_split(tmp_path, tokenizer_bundle, mock_registry):
     tokenizer_path, _, _ = tokenizer_bundle
     records = {
@@ -234,6 +339,7 @@ def test_model_forward_backward_and_checkpoint_resume(tmp_path, tokenizer_bundle
         d_ff=32,
         max_seq_len=16,
         dropout=0.0,
+        gradient_checkpointing=True,
     )
     model = build_model(config)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
@@ -326,6 +432,7 @@ def test_full_reset_includes_legacy_and_new_artifacts_but_protects_source(tmp_pa
         "toy_llm_data",
         "tokenizers",
         "datasets",
+        "datasets_sft",
         "checkpoints",
         "outputs",
     ]

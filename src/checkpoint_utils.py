@@ -67,9 +67,20 @@ def restore_random_states(states: Mapping[str, Any]) -> None:
 
     random.setstate(states["python"])
     _restore_numpy_state(states["numpy"])
-    torch.set_rng_state(states["torch_cpu"])
+
+    # ``torch.load(..., map_location="cuda")`` also moves RNG-state tensors to
+    # CUDA, but both CPU and CUDA generator APIs expect CPU uint8 state tensors.
+    # Normalize here so exact resume works regardless of checkpoint map location.
+    def cpu_byte_tensor(value: Any) -> torch.Tensor:
+        if not isinstance(value, torch.Tensor):
+            value = torch.as_tensor(value)
+        return value.detach().to(device="cpu", dtype=torch.uint8)
+
+    torch.set_rng_state(cpu_byte_tensor(states["torch_cpu"]))
     if torch.cuda.is_available() and "torch_cuda" in states:
-        torch.cuda.set_rng_state_all(states["torch_cuda"])
+        torch.cuda.set_rng_state_all(
+            [cpu_byte_tensor(state) for state in states["torch_cuda"]]
+        )
 
 
 def _atomic_torch_save(payload: Mapping[str, Any], path: Path) -> None:

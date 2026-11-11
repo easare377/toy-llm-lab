@@ -3,8 +3,10 @@ checkpoints/
 toy_llm_data/*.bin
 tokenizers/
 datasets/
+datasets_sft/
 outputs/
 project_reset_reports/
+checkpoints_selected_*.zip
 
 # Jupyter-generated files
 .ipynb_checkpoints/

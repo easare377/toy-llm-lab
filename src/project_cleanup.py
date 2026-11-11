@@ -16,6 +16,7 @@ ARTIFACT_DIRECTORIES = {
     "legacy_data": "toy_llm_data",
     "tokenizers": "tokenizers",
     "prepared_data": "datasets",
+    "prepared_sft_data": "datasets_sft",
     "checkpoints": "checkpoints",
     "training_outputs": "outputs",
 }

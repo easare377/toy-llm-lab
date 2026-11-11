@@ -355,7 +355,10 @@ def prepare_dataset(
         validation_writer.close()
         if not train_writer.complete or not validation_writer.complete:
             raise PreparedDataError(
-                "Source stream ended before token targets were reached: "
+                f"{dataset_name} source stream ended before its token targets "
+                "were reached. Lower the targets to values no greater than the "
+                "observed counts (with a little safety margin). The previous "
+                "completed output, if any, was left unchanged. Observed: "
                 f"train={train_writer.token_count}/{train_token_target}, "
                 f"validation={validation_writer.token_count}/{validation_token_target}."
             )
